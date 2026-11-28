@@ -1,0 +1,45 @@
+# CodeQL static analysis with the security-extended queries. Findings show up
+# in this repository's Security tab under Code scanning.
+name: 'CodeQL'
+
+'on':
+  push:
+    branches: ['main']
+  pull_request:
+    branches: ['main']
+  schedule:
+    - cron: '30 3 * * 1'
+
+concurrency:
+  group: codeql-${{ github.ref }}
+  cancel-in-progress: true
+
+# No permissions by default; the job asks only for what it needs.
+permissions: {}
+
+jobs:
+  analyze:
+    name: 'Analyze (javascript-typescript)'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read          # check out the code
+      security-events: write  # upload results to code scanning
+      actions: read           # read workflow run details for the upload
+
+    steps:
+      - name: 'Checkout code'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: 'Initialize CodeQL'
+        uses: github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        with:
+          languages: javascript-typescript
+          build-mode: none
+          queries: security-extended
+
+      - name: 'Perform CodeQL analysis'
+        uses: github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        with:
+          category: '/language:javascript-typescript'

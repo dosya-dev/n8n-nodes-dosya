@@ -61,6 +61,10 @@ on:
       # See "TAG CONVENTION" above if you prefer tags with a "v" prefix.
       - '*.*.*'
 
+# Read-only by default; the publish job below asks only for what it needs.
+permissions:
+  contents: read
+
 jobs:
   publish:
     name: Publish to npm

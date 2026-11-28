@@ -11,6 +11,8 @@ An [n8n](https://n8n.io) community node for [dosya.dev](https://dosya.dev) cloud
 - [Compared with the S3 node](#compared-with-the-s3-node)
 - [Compatibility](#compatibility)
 - [Development](#development)
+- [Contributing](#contributing)
+- [Security](#security)
 
 ## Installation
 
@@ -114,6 +116,7 @@ Built and tested with n8n 2.42 (`n8n-workflow` 2.42.4) and Node.js 22.
 npm install
 npm run build      # n8n-node build
 npm run lint       # n8n's community-node rules
+npm run typecheck  # TypeScript strict mode
 npm test           # unit tests, all HTTP mocked
 npm run dev        # n8n with this node, hot reloading
 ```
@@ -121,6 +124,14 @@ npm run dev        # n8n with this node, hot reloading
 `npm run test:live` runs the same operations against the real dosya.dev API. It needs `DOSYA_LIVE_API_KEY` (a full-access key on a **test** account) and `DOSYA_LIVE_WORKSPACE`, and creates and then removes a folder named `n8n-live-<timestamp>`.
 
 The node sends `User-Agent: n8n-nodes-dosya/<version>` so dosya.dev support can tell which client a request came from. It collects no telemetry and makes no requests other than the ones each operation needs.
+
+## Contributing
+
+Bug reports and pull requests are welcome. Open an issue at [github.com/dosya-dev/n8n-nodes-dosya/issues](https://github.com/dosya-dev/n8n-nodes-dosya/issues), and read [CONTRIBUTING.md](CONTRIBUTING.md) for how to build, test and submit a change. Release notes for every version are in [CHANGELOG.md](CHANGELOG.md) and on the [releases page](https://github.com/dosya-dev/n8n-nodes-dosya/releases).
+
+## Security
+
+Please do not report security problems in public issues. See [SECURITY.md](SECURITY.md) and report through [dosya.dev/bug-bounty](https://dosya.dev/bug-bounty/).
 
 ## License
 
