@@ -1,5 +1,7 @@
 # n8n-nodes-dosya
 
+dosya.dev is cloud storage for photographers, video editors and small teams who work with large files, with no download fees.
+
 An [n8n](https://n8n.io) community node for [dosya.dev](https://dosya.dev) cloud storage. Use it to save files from your workflows into a dosya.dev workspace, download them again, list a folder, create folders, and create share links.
 
 - [Installation](#installation)
