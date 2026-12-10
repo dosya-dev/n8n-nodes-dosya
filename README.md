@@ -58,6 +58,12 @@ Upload reads the file from a binary field of the incoming item. To find its name
 - **Create Folder:** `id`, `name`, `parent_id`, `workspace_id`, `created` (false when an existing folder was reused), `created_count`
 - **Create Share Link:** `id`, `url`, `target_type`, `target_id`, `expires_at`, `view_only`, `access_code_required`, `access_mode`, `created_at`
 
+With **Continue On Fail** (or the error output) on, a failed item carries `error`, plus `description`, `httpCode` and dosya.dev's refusal `code` when there is one, so an IF node can branch on them.
+
+### Share options from expressions
+
+n8n does not convert an expression's result to a field's type, so Access Code can receive a number and Expires In Days or View Only can receive text. The node converts the clear cases (`12345678` becomes the code `"12345678"`, `"7"` becomes 7 days, `"true"` and `"false"` become view-only on or off) and stops with an error for anything else, such as `"7 days"`, a negative number or `"yes"`. A protection you asked for is never left out silently. After the link is created, the node also checks that dosya.dev reports the access code, expiry and view-only mode that were asked for; if one is missing, it revokes the link and fails.
+
 ## Example workflows
 
 Importable workflows are in [`examples/`](examples). In n8n, use **Workflows > Import from File**, then pick your dosya.dev credential, workspace and folder in each dosya.dev node. None of them contain keys, IDs or personal data.
@@ -72,7 +78,9 @@ Each file's `notes` and sticky notes explain its setup and how to test it with `
 
 - **Binary data** is read and written through n8n's binary-data helpers, so it works whether n8n keeps binary data in memory, on disk or in S3. The node never reads environment variables or touches the file system itself.
 - **Files up to 50 MB** are sent in one request with a SHA-256 checksum; dosya.dev verifies the bytes and the output shows `hash_verified: true`.
-- **Files over 50 MB** are sent in 10 MB parts and then finalised. When n8n stores binary data outside memory, the file is streamed part by part and never held in memory whole.
+- **Files over 50 MB** are sent in 10 MB parts and then finalised. When n8n stores binary data outside memory, the file is streamed part by part and never held in memory whole. These uploads carry **no checksum** and show `hash_verified: false`. To prove such a file arrived intact, download it again and compare its SHA-256 with the original.
+- **Downloads** are checked against the size dosya.dev holds. A download that ends early fails instead of passing on part of a file.
+- **Answers** must be dosya.dev's own JSON. A redirect, or a page from something in between (a proxy, a captive portal, a maintenance page), fails the step instead of being read as an empty success.
 - **Names** are kept as they are, including spaces, accents, non-Latin scripts and symbols such as `&`, `#` and `+`. dosya.dev removes `/`, `\` and control characters from file names. If a name has no extension, the incoming file's extension is added, because dosya.dev sets a file's type from its extension.
 - **Same name, same folder:** dosya.dev keeps one file and stores the new upload as its next version (`is_new_version: true`). It does not create "file (1).pdf".
 - **Download types:** the file type of a download is taken from its name.
@@ -84,9 +92,12 @@ The node retries on its own only where repeating cannot create a duplicate:
 | Situation | What the node does |
 |---|---|
 | dosya.dev answers 429 (rate limited) | Waits for `Retry-After` (up to 30 seconds) and retries, at most 3 attempts. dosya.dev refuses these before doing any work, so this is safe for every operation. A longer wait, such as a daily transfer limit, is reported instead, with how long to wait. |
-| Timeout, dropped connection, 502/503/504 | Retried for reads, folder creation (an existing folder is reused) and upload parts. |
-| Upload of a file up to 50 MB | Sent with an idempotency key derived from the execution, node, destination, name and content. If the same item is sent again in the same execution, for example by n8n's **Retry On Fail**, dosya.dev returns the first upload (`deduplicated: true`) instead of storing it again. |
-| Create Share Link | Never repeated after an ambiguous failure, because each call creates a new link. The error tells you to check dosya.dev before running the step again. |
+| Timeout, dropped connection, 502/503/504 | Retried for reads, folder creation (an existing folder is reused) and upload parts. The download from the signed link is retried too (also on 429 and 500), each time with a fresh link. |
+| Upload of a file up to 50 MB | Sent with an idempotency key derived from the execution, node, run, destination, name and content. If the same item is sent again in the same run, for example by n8n's **Retry On Fail**, dosya.dev returns the first upload (`deduplicated: true`) instead of storing it again. The same file uploaded again in a later loop pass is stored again. |
+| Upload of a file over 50 MB | Has no idempotency key. If the answer to the final step is lost, the node asks dosya.dev whether the upload finished and returns the stored file. n8n's **Retry On Fail** starts a new upload, which can store the file again as its next version. |
+| Create Share Link | Never repeated after an ambiguous failure, because each call creates a new link. The error tells you to check dosya.dev before running the step again. n8n's own **Retry On Fail** re-runs the whole step and does not know this, so with it on, a lost answer can leave a second live link. Leave Retry On Fail off for this step, or revoke extra links in dosya.dev afterwards. |
+
+**Get Many** returns each file once even when files arrive while it pages. Sorted by **Name** it pages by position, so nothing is skipped either; in other orders a file deleted during paging can push another past a page boundary.
 
 Running a workflow again is a new execution, so it uploads again (as a new version of a same-named file) and creates a new share link.
 
@@ -94,7 +105,7 @@ Running a workflow again is a new execution, so it uploads again (as a new versi
 
 These come from dosya.dev and your plan, not from the node:
 
-- **Storage:** uploads stop when the workspace owner's plan is full. The error names the limit and how to free space or upgrade at [app.dosya.dev/billing](https://app.dosya.dev/billing). See [dosya.dev/pricing](https://dosya.dev/pricing) for plans.
+- **Storage:** uploads stop when the workspace owner's plan is full. The error names the limit and how to free space or upgrade at [app.dosya.dev/billing](https://app.dosya.dev/billing). See [dosya.dev/pricing](https://dosya.dev/pricing/) for plans.
 - **Free plan:** at most 5 active share links at a time, share links last at most 7 days, and downloads are capped per day.
 - **Per-file size:** a plan, a workspace or an API key can set a maximum file size.
 - **Request rate:** rate-limited requests are retried as described above.

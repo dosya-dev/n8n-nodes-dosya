@@ -60,6 +60,12 @@ export interface DosyaRequest {
 	idempotent: boolean;
 	timeout?: number;
 	itemIndex?: number;
+	/**
+	 * Whether a success carries dosya.dev's `{ ok: true, ... }` envelope.
+	 * Every route does except `download-url`, which answers the bare link.
+	 * Default true.
+	 */
+	envelope?: boolean;
 }
 
 export interface DosyaResponse<T> {
@@ -105,6 +111,27 @@ export function parseBody(raw: unknown): IDataObject {
 		}
 	}
 	return raw as IDataObject;
+}
+
+/**
+ * A success body as dosya.dev sends it: a JSON object, with `ok: true` when the
+ * route uses the envelope. Anything else (an HTML maintenance page, a captive
+ * portal, a proxy's own answer) is `undefined`, because reading it as an
+ * empty answer would turn into "upload OK" with no file, or an empty folder.
+ */
+export function apiSuccessBody(raw: unknown, envelope = true): IDataObject | undefined {
+	let value: unknown = raw;
+	if (Buffer.isBuffer(value)) value = value.toString('utf8');
+	if (typeof value === 'string') {
+		try {
+			value = JSON.parse(value);
+		} catch {
+			return undefined;
+		}
+	}
+	if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
+	if (envelope && (value as IDataObject).ok !== true) return undefined;
+	return value as IDataObject;
 }
 
 const TRANSIENT_CODES = new Set([
@@ -262,10 +289,30 @@ export async function dosyaRequest(this: Context, request: DosyaRequest): Promis
 			});
 		}
 
-		const body = parseBody(response.body);
-		if (response.statusCode < 400) {
-			return { statusCode: response.statusCode, headers: response.headers ?? {}, body };
+		const ambiguous =
+			request.idempotent || hasIdempotencyKey
+				? undefined
+				: ' dosya.dev may already have done the work, so check dosya.dev before running this step again.';
+		if (response.statusCode >= 300 && response.statusCode < 400) {
+			// Redirects are never followed (the key stays on api.dosya.dev), and
+			// never taken for a success either.
+			throw new NodeOperationError(this.getNode(), `dosya.dev answered with a redirect (status ${response.statusCode})`, {
+				description: `Something between n8n and api.dosya.dev, such as a proxy or a captive portal, answered instead of the API.${ambiguous ?? ''}`,
+				itemIndex: request.itemIndex,
+			});
 		}
+		if (response.statusCode < 300) {
+			const ok = apiSuccessBody(response.body, request.envelope ?? true);
+			if (!ok) {
+				throw new NodeOperationError(this.getNode(), 'dosya.dev sent an answer this node cannot read', {
+					description: `The answer was not dosya.dev's API response, for example a maintenance page or a proxy's own page.${ambiguous ?? ' Try again in a few minutes.'}`,
+					itemIndex: request.itemIndex,
+				});
+			}
+			return { statusCode: response.statusCode, headers: response.headers ?? {}, body: ok };
+		}
+
+		const body = parseBody(response.body);
 
 		const retryAfter = parseRetryAfter(header(response.headers, 'retry-after'));
 		const retryable =

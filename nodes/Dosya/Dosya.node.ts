@@ -1,4 +1,5 @@
 import type {
+	IDataObject,
 	IExecuteFunctions,
 	INodeExecutionData,
 	INodeProperties,
@@ -429,7 +430,7 @@ export class Dosya implements INodeType {
 				}
 			} catch (error) {
 				if (this.continueOnFail()) {
-					returnData.push({ json: { error: (error as Error).message }, pairedItem: { item: i } });
+					returnData.push({ json: errorOutput(error), pairedItem: { item: i } });
 					continue;
 				}
 				throw asNodeError(this, error, i);
@@ -437,4 +438,20 @@ export class Dosya implements INodeType {
 		}
 		return [returnData];
 	}
+}
+
+/**
+ * The item a failure becomes with Continue On Fail: the message plus what a
+ * workflow can branch on (the HTTP status and dosya.dev's refusal code), so
+ * an IF node need not parse the sentence.
+ */
+export function errorOutput(error: unknown): IDataObject {
+	const e = error as { message?: unknown; description?: unknown; httpCode?: unknown; context?: { data?: unknown }; cause?: unknown };
+	const out: IDataObject = { error: typeof e?.message === 'string' ? e.message : String(error) };
+	if (typeof e?.description === 'string' && e.description) out.description = e.description;
+	const httpCode = Number(e?.httpCode);
+	if (Number.isInteger(httpCode) && httpCode > 0) out.httpCode = httpCode;
+	const code = (e as { errorResponse?: { code?: unknown } })?.errorResponse?.code;
+	if (typeof code === 'string' && code) out.code = code;
+	return out;
 }

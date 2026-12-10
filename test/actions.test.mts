@@ -214,6 +214,80 @@ describe('Upload', () => {
 	});
 });
 
+describe('Upload: findings from the 2026-12 n8n report', () => {
+	it('POT-001: the same file uploaded again in a later loop pass gets a new idempotency key', async () => {
+		const data = bytes(1000, 9);
+		const keyFor = async (runIndex: number) => {
+			const { context, calls } = fakeContext({
+				params: uploadParams(),
+				binary: { data: inlineBinary(data) },
+				runIndex,
+				api: [created({ id: 'file_1', name: 'a.pdf', version: 1 })],
+			});
+			await uploadFile.call(context, 0);
+			return calls[0].headers['X-Dosya-Idempotency-Key'];
+		};
+		expect(await keyFor(0)).toBe(await keyFor(0));
+		expect(await keyFor(0)).not.toBe(await keyFor(2));
+	});
+
+	it('BUG-001: a 200 without a file is not reported as an upload', async () => {
+		const { context } = fakeContext({
+			params: uploadParams(),
+			binary: { data: inlineBinary(bytes(100)) },
+			api: [{ status: 200, body: { ok: true } }],
+		});
+		await expect(uploadFile.call(context, 0)).rejects.toThrow(/did not include the file/);
+	});
+
+	const big = () => {
+		const size = 51 * MB;
+		return { size, binary: { data: inlineBinary(bytes(size, 4), 'big.bin', 'application/octet-stream') } };
+	};
+	const init = { status: 201, body: { ok: true, session_id: 'upl_9', resumable: { part_size: 26 * MB, total_parts: 2 } } };
+	const partOk = { status: 201, body: { ok: true } };
+
+	it('BUG-003: a lost answer to complete is recovered from the session status, not aborted', async () => {
+		const { binary } = big();
+		const { context, calls } = fakeContext({
+			params: uploadParams(),
+			binary,
+			api: [
+				init,
+				partOk,
+				partOk,
+				{ throw: Object.assign(new Error('socket hang up'), { code: 'ECONNRESET' }) },
+				{ status: 200, body: { ok: true, status: 'complete', file_id: 'file_big' } },
+				{ status: 200, body: { ok: true, file: { id: 'file_big', name: 'big.bin', size_bytes: 51 * MB, current_version: 1 } } },
+			],
+		});
+		const out = await uploadFile.call(context, 0);
+		expect(out.json).toMatchObject({ id: 'file_big', version: 1, is_new_version: false, upload_method: 'multi-part' });
+		const lines = calls.map((c) => `${c.method} ${c.url.replace('https://api.dosya.dev', '')}`);
+		expect(lines).toContain('GET /api/upload/upl_9/status');
+		expect(lines).not.toContain('DELETE /api/upload/upl_9');
+	});
+
+	it('BUG-003: an unfinished session after a failed complete is still aborted', async () => {
+		const { binary } = big();
+		const { context, calls } = fakeContext({
+			params: uploadParams(),
+			binary,
+			api: [
+				init,
+				partOk,
+				partOk,
+				{ status: 503, body: { ok: false, error: 'busy' } },
+				{ status: 200, body: { ok: true, status: 'uploading', file_id: null } },
+				{ status: 200, body: { ok: true, status: 'uploading', file_id: null } },
+				{ status: 200, body: { ok: true } },
+			],
+		});
+		await expect(uploadFile.call(context, 0)).rejects.toThrow();
+		expect(calls.at(-1)).toMatchObject({ method: 'DELETE', url: 'https://api.dosya.dev/api/upload/upl_9' });
+	});
+});
+
 describe('resolveFileName', () => {
 	it('keeps the incoming name and adds a missing extension', () => {
 		expect(resolveFileName('', { fileName: UNICODE_NAME, fileExtension: 'pdf' })).toBe(UNICODE_NAME);
@@ -252,6 +326,55 @@ describe('Download', () => {
 		await downloadFile.call(context, 0);
 		expect(prepared[0].mimeType).toBeUndefined();
 		expect(prepared[0].fileName).toBe('scan.pdf');
+	});
+
+	it('never follows a redirect from the signed link, and refuses one', async () => {
+		const { context, prepared } = fakeContext({
+			params: { file: 'file_1', binaryPropertyName: 'data' },
+			api: [{ status: 200, body: { url: 'https://storage.example/x', size: 3, name: 'a.txt' } }],
+			download: { status: 302, headers: { location: 'http://169.254.169.254/latest/meta-data/' }, stream: streamOf(Buffer.from(''), 1) },
+		});
+		await expect(downloadFile.call(context, 0)).rejects.toThrow(/answered with status 302/);
+		const request = (context.helpers.httpRequest as unknown as { mock: { calls: unknown[][] } }).mock.calls[0][0] as Record<string, unknown>;
+		expect(request.disableFollowRedirect).toBe(true);
+		expect(prepared).toHaveLength(0);
+	});
+
+	it('refuses a signed link that is not https before fetching it', async () => {
+		for (const url of ['http://storage.example/x', 'file:///etc/passwd', 'https://user:pw@storage.example/x', 'not a url']) {
+			const { context, calls } = fakeContext({
+				params: { file: 'file_1', binaryPropertyName: 'data' },
+				api: [{ status: 200, body: { url, size: 3, name: 'a.txt' } }],
+				download: { status: 200, stream: streamOf(Buffer.from('abc'), 1) },
+			});
+			await expect(downloadFile.call(context, 0)).rejects.toThrow(/download link/);
+			expect(calls).toHaveLength(1);
+		}
+	});
+
+	it('BUG-002: a body that ends early is refused, not passed on as the file', async () => {
+		const { context } = fakeContext({
+			params: { file: 'file_1', binaryPropertyName: 'data' },
+			api: [{ status: 200, body: { url: 'https://storage.example/x', size: 1048576, name: 'v.mp4' } }],
+			download: { status: 200, stream: streamOf(bytes(524288), 65536) },
+		});
+		await expect(downloadFile.call(context, 0)).rejects.toThrow(/incomplete/);
+	});
+
+	it('BUG-004: a 503 from the signed link is retried with a fresh link', async () => {
+		const data = Buffer.from('hello');
+		const grant = { status: 200, body: { url: 'https://storage.example/x', size: data.length, name: 'a.txt' } };
+		const { context, calls, helpers } = fakeContext({
+			params: { file: 'file_1', binaryPropertyName: 'data' },
+			api: [grant, grant],
+		});
+		helpers.httpRequest
+			.mockResolvedValueOnce({ statusCode: 503, headers: {}, body: streamOf(Buffer.from('busy'), 4) })
+			.mockResolvedValueOnce({ statusCode: 200, headers: {}, body: streamOf(data, 2) });
+		const out = await downloadFile.call(context, 0);
+		expect(out.json).toMatchObject({ size: data.length });
+		expect(calls.filter((c) => c.url.endsWith('/download-url'))).toHaveLength(2);
+		expect(helpers.httpRequest).toHaveBeenCalledTimes(2);
 	});
 
 	it('reports an unavailable file', async () => {
@@ -301,6 +424,45 @@ describe('Get Many', () => {
 			api: [{ status: 200, body: { ok: true, folders: [], files: [], pagination: { total_pages: 1 } } }],
 		});
 		expect(await listFiles.call(context, 0)).toEqual([]);
+	});
+});
+
+describe('Get Many: findings from the 2026-12 n8n report', () => {
+	const file = (n: number) => ({ id: `file_${n}`, name: `f${n}.txt`, size_bytes: n });
+
+	it('POT-002: a file that slides onto the next offset page is returned once', async () => {
+		const { context } = fakeContext({
+			params: { workspace: 'ws_test', folder: '', returnAll: true, options: {} },
+			api: [
+				{ status: 200, body: { ok: true, files: [file(1), file(2)], pagination: { total_pages: 2 } } },
+				{ status: 200, body: { ok: true, files: [file(2), file(3)], pagination: { total_pages: 2 } } },
+			],
+		});
+		const out = await listFiles.call(context, 0);
+		expect(out.map((o) => o.json.id)).toEqual(['file_1', 'file_2', 'file_3']);
+	});
+
+	it('POT-002: sorted by name it pages by cursor', async () => {
+		const { context, calls } = fakeContext({
+			params: { workspace: 'ws_test', folder: '', returnAll: true, options: { sort: 'name' } },
+			api: [
+				{ status: 200, body: { ok: true, files: [file(1)], pagination: { next_cursor: 'c2' } } },
+				{ status: 200, body: { ok: true, files: [file(2)], pagination: { next_cursor: null } } },
+			],
+		});
+		const out = await listFiles.call(context, 0);
+		expect(out.map((o) => o.json.id)).toEqual(['file_1', 'file_2']);
+		expect(calls[0].qs).toMatchObject({ sort: 'name', dir: 'asc', cursor: '' });
+		expect(calls[0].qs?.page).toBeUndefined();
+		expect(calls[1].qs).toMatchObject({ cursor: 'c2' });
+	});
+
+	it('BUG-001: an answer without a file list is not an empty folder', async () => {
+		const { context } = fakeContext({
+			params: { workspace: 'ws_test', folder: '', returnAll: true, options: {} },
+			api: [{ status: 200, body: { ok: true } }],
+		});
+		await expect(listFiles.call(context, 0)).rejects.toThrow(/file list/);
 	});
 });
 
@@ -372,6 +534,60 @@ describe('Create Share Link', () => {
 	});
 });
 
+describe('Create Share Link: SEC-F-001, options from expressions', () => {
+	const ok = (link: object) => ({ status: 201, body: { ok: true, link: { id: 'lnk_1', url: 'https://dosya.dev/s/abc', lock_mode: 'none', expires_at: null, created_at: 1791000000, ...link } } });
+	const run = (options: object, api: unknown[] = []) => {
+		const f = fakeContext({ params: { shareTarget: 'file', file: 'file_1', options }, api: api as never });
+		return { ...f, promise: createShareLink.call(f.context, 0) };
+	};
+
+	it('sends a numeric access code as text instead of dropping it', async () => {
+		const { promise, calls } = run({ accessCode: 123456789 }, [ok({ is_password_protected: true })]);
+		const out = await promise;
+		expect(calls[0].body).toEqual({ password: '123456789' });
+		expect(out.json.access_code_required).toBe(true);
+	});
+
+	it('reads "7" and "true" from an expression as 7 days and view-only', async () => {
+		const { promise, calls } = run({ expiresInDays: '7', viewOnly: 'true' }, [ok({ lock_mode: 'view_only', expires_at: 1791604800 })]);
+		await promise;
+		expect(calls[0].body).toEqual({ expires_in_days: 7, lock_mode: 'view_only' });
+	});
+
+	it('refuses an expiry it cannot read, before any link exists', async () => {
+		for (const expiresInDays of ['7 days', -1, Number.NaN, {}]) {
+			const { promise, calls } = run({ expiresInDays });
+			await expect(promise).rejects.toThrow(/Expires In Days/);
+			expect(calls).toHaveLength(0);
+		}
+	});
+
+	it('refuses a View Only value it cannot read, before any link exists', async () => {
+		for (const viewOnly of ['yes', 2, {}]) {
+			const { promise, calls } = run({ viewOnly });
+			await expect(promise).rejects.toThrow(/View Only/);
+			expect(calls).toHaveLength(0);
+		}
+	});
+
+	it('refuses an access code that is not text or a number', async () => {
+		const { promise, calls } = run({ accessCode: { code: 'x' } });
+		await expect(promise).rejects.toThrow(/access code must be text/);
+		expect(calls).toHaveLength(0);
+	});
+
+	it('revokes and fails when dosya.dev reports the link without the protection asked for', async () => {
+		const { promise, calls } = run({ accessCode: 'correct-horse' }, [ok({ is_password_protected: false }), { status: 200, body: { ok: true } }]);
+		await expect(promise).rejects.toThrow(/without its access code/);
+		expect(calls[1]).toMatchObject({ method: 'POST', url: 'https://api.dosya.dev/api/shares/lnk_1/revoke' });
+	});
+
+	it('fails when a view-only link comes back downloadable', async () => {
+		const { promise } = run({ viewOnly: true }, [ok({ lock_mode: 'none' }), { status: 200, body: { ok: true } }]);
+		await expect(promise).rejects.toThrow(/without its view-only/);
+	});
+});
+
 describe('execute', () => {
 	it('keeps going with an error item per failed input when Continue On Fail is on', async () => {
 		const { context } = fakeContext({
@@ -384,7 +600,8 @@ describe('execute', () => {
 			],
 		});
 		const [out] = await new Dosya().execute.call(context);
-		expect(out[0]).toEqual({ json: { error: "You don't have permission to create folders" }, pairedItem: { item: 0 } });
+		expect(out[0].pairedItem).toEqual({ item: 0 });
+		expect(out[0].json).toMatchObject({ error: "You don't have permission to create folders", httpCode: 403 });
 		expect(out[1].json).toMatchObject({ id: 'fld_1', created: true });
 	});
 });

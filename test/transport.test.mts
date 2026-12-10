@@ -216,4 +216,30 @@ describe('dosyaRequest', () => {
 			expect(e.description).toContain('https://app.dosya.dev/billing');
 		});
 	});
+
+	describe('BUG-001: only dosya.dev API answers count as success', () => {
+		it('refuses an HTML page with status 200', async () => {
+			const { context } = fakeContext({ params: {}, api: [{ status: 200, body: '<html>Maintenance</html>' }] });
+			const error = await failure(dosyaRequest.call(context, { method: 'GET', path: '/api/files', idempotent: true }));
+			expect(error.message).toMatch(/cannot read/);
+		});
+
+		it('refuses JSON without ok: true', async () => {
+			const { context } = fakeContext({ params: {}, api: [{ status: 200, body: { files: [] } }] });
+			await expect(dosyaRequest.call(context, { method: 'GET', path: '/api/files', idempotent: true })).rejects.toThrow(/cannot read/);
+		});
+
+		it('accepts a bare JSON object where the route has no envelope', async () => {
+			const { context } = fakeContext({ params: {}, api: [{ status: 200, body: { url: 'https://x', size: 1 } }] });
+			const res = await dosyaRequest.call(context, { method: 'GET', path: '/api/files/f/download-url', idempotent: true, envelope: false });
+			expect(res.body.url).toBe('https://x');
+		});
+
+		it('refuses a redirect, and says the work may be done on a write', async () => {
+			const { context } = fakeContext({ params: {}, api: [{ status: 302, headers: { location: 'https://portal.example' } }] });
+			const error = await failure(dosyaRequest.call(context, { method: 'POST', path: '/api/files/f/share', idempotent: false }));
+			expect(error.message).toMatch(/redirect \(status 302\)/);
+			expect(error.description).toMatch(/check dosya.dev/);
+		});
+	});
 });

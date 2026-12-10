@@ -1,12 +1,13 @@
 import { createHash } from 'crypto';
 import type { IBinaryData, IDataObject, IExecuteFunctions, INodeExecutionData } from 'n8n-workflow';
-import { NodeOperationError } from 'n8n-workflow';
+import { NodeApiError, NodeOperationError, sleep } from 'n8n-workflow';
 
 import {
 	dosyaRequest,
 	getHeader,
 	IDEMPOTENCY_HEADER,
 	ONE_SHOT_MAX_BYTES,
+	parseRetryAfter,
 	REPLAY_HEADER,
 	USER_AGENT,
 } from './transport';
@@ -37,6 +38,38 @@ function requireValue(context: IExecuteFunctions, value: string, what: string, i
 		});
 	}
 	return value;
+}
+
+/**
+ * The object dosya.dev's answer must carry, refused when it is missing. A
+ * success without it would pass on an empty item ("uploaded", but no file id).
+ */
+function expectObject(
+	context: IExecuteFunctions,
+	body: IDataObject,
+	key: string,
+	idKey: string,
+	itemIndex: number,
+): IDataObject {
+	const value = body[key];
+	if (value && typeof value === 'object' && !Array.isArray(value)) {
+		const id = (value as IDataObject)[idKey];
+		if (typeof id === 'string' && id !== '') return value as IDataObject;
+	}
+	throw new NodeOperationError(context.getNode(), `dosya.dev's answer did not include the ${key}`, {
+		description: 'The request may still have worked. Check dosya.dev before running this step again.',
+		itemIndex,
+	});
+}
+
+/** n8n's run index of this node: the same across Retry On Fail attempts, new for each loop pass. */
+function runIndexOf(context: IExecuteFunctions, itemIndex: number): number {
+	try {
+		const n = Number(context.getWorkflowDataProxy(itemIndex).$runIndex);
+		return Number.isInteger(n) && n >= 0 ? n : 0;
+	} catch {
+		return 0;
+	}
 }
 
 function isoFromUnix(value: unknown): string | null {
@@ -76,6 +109,8 @@ export function idempotencyKey(parts: {
 	fileName: string;
 	sha256: string;
 	itemIndex: number;
+	/** Without it, upload A, B, A in a loop replayed the first A instead of storing the third. */
+	runIndex?: number;
 }): string {
 	const seed = [
 		'n8n-nodes-dosya',
@@ -86,6 +121,7 @@ export function idempotencyKey(parts: {
 		parts.fileName,
 		parts.sha256,
 		String(parts.itemIndex),
+		String(parts.runIndex ?? 0),
 	].join('\n');
 	const h = createHash('sha256').update(seed).digest('hex');
 	const variant = ((parseInt(h[16], 16) & 0x3) | 0x8).toString(16);
@@ -166,6 +202,7 @@ async function uploadOneShot(
 			fileName: target.fileName,
 			sha256,
 			itemIndex: i,
+			runIndex: runIndexOf(this, i),
 		});
 	}
 
@@ -183,7 +220,7 @@ async function uploadOneShot(
 		itemIndex: i,
 	});
 	return {
-		file: (response.body.file ?? {}) as IDataObject,
+		file: expectObject(this, response.body, 'file', 'id', i),
 		replayed: getHeader(response, REPLAY_HEADER) === 'true',
 		method: 'single request',
 	};
@@ -258,6 +295,8 @@ async function uploadInParts(
 		: await this.helpers.getBinaryDataBuffer(i, target.field);
 
 	let completed = false;
+	// Only a `complete` that failed can have left a finished session behind.
+	let reachedComplete = false;
 	try {
 		let partNumber = 0;
 		for await (const part of chunksOf(source, partSize)) {
@@ -273,20 +312,37 @@ async function uploadInParts(
 				itemIndex: i,
 			});
 		}
-		// Completing twice is refused rather than duplicated, but it is still
-		// not retried after an ambiguous failure: the second answer would be a
-		// confusing "already complete" for an upload that did succeed.
-		const done = await dosyaRequest.call(this, {
-			method: 'POST',
-			path: `/api/upload/${encodeURIComponent(sessionId)}/complete`,
-			idempotent: false,
-			timeout: UPLOAD_TIMEOUT_MS,
-			itemIndex: i,
-		});
+		// Completing twice is refused (409) rather than duplicated. After an
+		// unclear outcome (no answer, a 5xx, or that 409) the session's own
+		// status says whether the file was stored, so a lost answer is not
+		// reported as a failure and the finished session is never aborted.
+		let done: Awaited<ReturnType<typeof dosyaRequest>>;
+		reachedComplete = true;
+		try {
+			done = await dosyaRequest.call(this, {
+				method: 'POST',
+				path: `/api/upload/${encodeURIComponent(sessionId)}/complete`,
+				idempotent: false,
+				timeout: UPLOAD_TIMEOUT_MS,
+				itemIndex: i,
+			});
+		} catch (error) {
+			const recovered = await completedFile.call(this, i, sessionId, error);
+			if (!recovered) {
+				// dosyaRequest already turned it into a node error; keep it as it is.
+				const nodeError: NodeOperationError | NodeApiError =
+					error instanceof NodeOperationError || error instanceof NodeApiError
+						? error
+						: new NodeOperationError(this.getNode(), error as Error, { itemIndex: i });
+				throw nodeError;
+			}
+			completed = true;
+			return { file: recovered, replayed: false, method: 'multi-part' };
+		}
 		completed = true;
-		return { file: (done.body.file ?? {}) as IDataObject, replayed: false, method: 'multi-part' };
+		return { file: expectObject(this, done.body, 'file', 'id', i), replayed: false, method: 'multi-part' };
 	} finally {
-		if (!completed) {
+		if (!completed && !(reachedComplete && (await sessionFinished.call(this, sessionId)))) {
 			// Free the session at once instead of leaving it to the sweep. Best effort.
 			await dosyaRequest
 				.call(this, { method: 'DELETE', path: `/api/upload/${encodeURIComponent(sessionId)}`, idempotent: true })
@@ -295,62 +351,191 @@ async function uploadInParts(
 	}
 }
 
+/** Whether a `complete` failure left an outcome dosya.dev may have finished anyway. */
+function unclearOutcome(error: unknown): boolean {
+	const httpCode = Number((error as { httpCode?: unknown })?.httpCode);
+	if (Number.isFinite(httpCode) && httpCode > 0) return httpCode === 409 || httpCode >= 500;
+	// No status at all: the connection failed or the answer could not be read.
+	return true;
+}
+
+async function uploadStatus(this: IExecuteFunctions, sessionId: string): Promise<IDataObject | undefined> {
+	try {
+		const res = await dosyaRequest.call(this, {
+			method: 'GET',
+			path: `/api/upload/${encodeURIComponent(sessionId)}/status`,
+			idempotent: true,
+		});
+		return res.body;
+	} catch {
+		return undefined;
+	}
+}
+
+async function sessionFinished(this: IExecuteFunctions, sessionId: string): Promise<boolean> {
+	const status = await uploadStatus.call(this, sessionId);
+	return status?.status === 'complete';
+}
+
+/** The stored file, when an unclear `complete` did store it; otherwise undefined. */
+async function completedFile(
+	this: IExecuteFunctions,
+	i: number,
+	sessionId: string,
+	error: unknown,
+): Promise<IDataObject | undefined> {
+	if (!unclearOutcome(error)) return undefined;
+	const status = await uploadStatus.call(this, sessionId);
+	const fileId = status?.status === 'complete' ? status.file_id : undefined;
+	if (typeof fileId !== 'string' || fileId === '') return undefined;
+	const file = await dosyaRequest.call(this, {
+		method: 'GET',
+		path: `/api/files/${encodeURIComponent(fileId)}`,
+		idempotent: true,
+		itemIndex: i,
+	});
+	const record = expectObject(this, file.body, 'file', 'id', i);
+	return { ...record, version: record.version ?? record.current_version };
+}
+
 /* ----------------------------------------------------------------- download */
+
+/** A plain https URL with no user:password part: the only shape a signed link has. */
+function isSignedLink(url: unknown): url is string {
+	if (typeof url !== 'string') return false;
+	try {
+		const u = new URL(url);
+		return u.protocol === 'https:' && u.username === '' && u.password === '';
+	} catch {
+		return false;
+	}
+}
+
+/** Answers from the signed link that are worth asking again (with a fresh link). */
+const RETRYABLE_DOWNLOAD_STATUS = new Set([429, 500, 502, 503, 504]);
+const DOWNLOAD_ATTEMPTS = 3;
+const MAX_DOWNLOAD_RETRY_WAIT_SECONDS = 30;
+
+const TRANSIENT_DOWNLOAD_CODES = new Set(['ECONNRESET', 'ECONNABORTED', 'ETIMEDOUT', 'EPIPE', 'EAI_AGAIN', 'ECONNREFUSED']);
+
+function isTransientDownloadError(error: unknown): boolean {
+	const code = (error as { code?: unknown } | undefined)?.code;
+	const cause = (error as { cause?: { code?: unknown } } | undefined)?.cause?.code;
+	return (
+		(typeof code === 'string' && TRANSIENT_DOWNLOAD_CODES.has(code)) ||
+		(typeof cause === 'string' && TRANSIENT_DOWNLOAD_CODES.has(cause))
+	);
+}
 
 export async function downloadFile(this: IExecuteFunctions, i: number): Promise<INodeExecutionData> {
 	const fileId = requireValue(this, rlValue(this, 'file', i), 'file', i);
 	const outputField = (this.getNodeParameter('binaryPropertyName', i) as string).trim();
 
-	// download-url hands back a short-lived signed link as JSON. The bytes are
-	// then fetched WITHOUT the credential, so the API key never leaves
-	// api.dosya.dev.
-	const grant = await dosyaRequest.call(this, {
-		method: 'GET',
-		path: `/api/files/${encodeURIComponent(fileId)}/download-url`,
-		idempotent: true,
-		itemIndex: i,
-	});
-	const url = grant.body.url as string;
-	const name = (grant.body.name as string) || fileId;
-
-	let response: { statusCode: number; headers: Record<string, unknown>; body: unknown };
-	try {
-		response = await this.helpers.httpRequest({
+	for (let attempt = 1; ; attempt++) {
+		// download-url hands back a short-lived signed link as JSON. The bytes
+		// are then fetched WITHOUT the credential, so the API key never leaves
+		// api.dosya.dev. Each attempt asks for a fresh link, so a retry never
+		// runs into one that expired while waiting.
+		const grant = await dosyaRequest.call(this, {
 			method: 'GET',
-			url,
-			encoding: 'stream',
-			returnFullResponse: true,
-			ignoreHttpStatusErrors: true,
-			headers: { 'User-Agent': USER_AGENT },
-			timeout: UPLOAD_TIMEOUT_MS,
-		});
-	} catch (error) {
-		throw new NodeOperationError(this.getNode(), error as Error, {
-			message: 'Could not download the file from dosya.dev',
-			description: 'Check the network connection of your n8n instance, then try again.',
+			path: `/api/files/${encodeURIComponent(fileId)}/download-url`,
+			idempotent: true,
+			envelope: false,
 			itemIndex: i,
 		});
-	}
-	if (response.statusCode >= 400) {
-		throw new NodeOperationError(
-			this.getNode(),
-			`The download link from dosya.dev answered with status ${response.statusCode}`,
-			{ description: 'The link may have expired before the download started. Try again.', itemIndex: i },
-		);
-	}
+		const url = grant.body.url as string;
+		const name = (grant.body.name as string) || fileId;
+		if (!isSignedLink(url)) {
+			throw new NodeOperationError(this.getNode(), 'dosya.dev returned a download link this node will not open', {
+				description: 'The link was not a plain https address. Try again, and contact dosya.dev support if it keeps happening.',
+				itemIndex: i,
+			});
+		}
+		const expectedSize = Number(grant.body.size);
+		const retry = attempt < DOWNLOAD_ATTEMPTS;
 
-	// The signed link usually answers application/octet-stream whatever the
-	// file is (seen live), so a generic type is not passed on: n8n then
-	// derives the type from the file name, the same way dosya.dev does.
-	const headerType = (getHeader(response, 'content-type') ?? '').split(';')[0].trim().toLowerCase();
-	const mimeType = headerType && headerType !== 'application/octet-stream' ? headerType : undefined;
-	const binary = await this.helpers.prepareBinaryData(response.body as BinaryStream, name, mimeType);
+		let response: { statusCode: number; headers: Record<string, unknown>; body: unknown };
+		try {
+			response = await this.helpers.httpRequest({
+				method: 'GET',
+				url,
+				encoding: 'stream',
+				returnFullResponse: true,
+				ignoreHttpStatusErrors: true,
+				// The signed link answers with the bytes, never a redirect. Following
+				// one would let whoever answers it point this n8n server at any
+				// address (an internal service, a cloud metadata endpoint) and hand
+				// the reply on as the file, so a 3xx is refused below like an error.
+				disableFollowRedirect: true,
+				headers: { 'User-Agent': USER_AGENT },
+				timeout: UPLOAD_TIMEOUT_MS,
+			});
+		} catch (error) {
+			if (retry && isTransientDownloadError(error)) {
+				await sleep(attempt * 1000);
+				continue;
+			}
+			throw new NodeOperationError(this.getNode(), error as Error, {
+				message: 'Could not download the file from dosya.dev',
+				description: 'Check the network connection of your n8n instance, then try again.',
+				itemIndex: i,
+			});
+		}
+		if (response.statusCode >= 300) {
+			if (retry && RETRYABLE_DOWNLOAD_STATUS.has(response.statusCode)) {
+				const wait = parseRetryAfter(getHeader(response, 'retry-after')) ?? attempt;
+				if (wait <= MAX_DOWNLOAD_RETRY_WAIT_SECONDS) {
+					await drain(response.body);
+					await sleep(wait * 1000);
+					continue;
+				}
+			}
+			throw new NodeOperationError(
+				this.getNode(),
+				`The download link from dosya.dev answered with status ${response.statusCode}`,
+				{ description: 'The link may have expired before the download started. Try again.', itemIndex: i },
+			);
+		}
 
-	return {
-		json: { id: fileId, name, size: grant.body.size, mime_type: binary.mimeType ?? mimeType ?? null },
-		binary: { [outputField]: binary },
-		pairedItem: { item: i },
-	};
+		// The signed link usually answers application/octet-stream whatever the
+		// file is (seen live), so a generic type is not passed on: n8n then
+		// derives the type from the file name, the same way dosya.dev does.
+		const headerType = (getHeader(response, 'content-type') ?? '').split(';')[0].trim().toLowerCase();
+		const mimeType = headerType && headerType !== 'application/octet-stream' ? headerType : undefined;
+		const binary = await this.helpers.prepareBinaryData(response.body as BinaryStream, name, mimeType);
+
+		// A body that ended cleanly but short is still half a file. Compare what
+		// was stored with the size dosya.dev holds before anything downstream
+		// trusts it (and, say, deletes the local original).
+		const storedSize = binary.id
+			? (await this.helpers.getBinaryMetadata(binary.id)).fileSize
+			: Buffer.byteLength(binary.data ?? '', 'base64');
+		if (Number.isFinite(expectedSize) && expectedSize >= 0 && storedSize !== expectedSize) {
+			throw new NodeOperationError(this.getNode(), 'The download from dosya.dev was incomplete', {
+				description: `Expected ${expectedSize} bytes but received ${storedSize}. Try again.`,
+				itemIndex: i,
+			});
+		}
+
+		return {
+			json: { id: fileId, name, size: Number.isFinite(expectedSize) ? expectedSize : storedSize, mime_type: binary.mimeType ?? mimeType ?? null },
+			binary: { [outputField]: binary },
+			pairedItem: { item: i },
+		};
+	}
+}
+
+/** Read and discard a body that will not be used, so its connection is freed. */
+async function drain(body: unknown): Promise<void> {
+	if (!body || typeof (body as AsyncIterable<unknown>)[Symbol.asyncIterator] !== 'function') return;
+	try {
+		const reader = (body as AsyncIterable<unknown>)[Symbol.asyncIterator]();
+		while (!(await reader.next()).done) {
+			// discard
+		}
+	} catch {
+		// nothing to do: the body is being thrown away
+	}
 }
 
 /* --------------------------------------------------------------------- list */
@@ -366,14 +551,32 @@ export async function listFiles(this: IExecuteFunctions, i: number): Promise<INo
 
 	const results: INodeExecutionData[] = [];
 	const push = (json: IDataObject) => results.push({ json, pairedItem: { item: i } });
+	// Offset pages shift when files arrive while paging, so the last file of
+	// one page can come back on the next. Each id is returned once.
+	const seen = new Set<string>();
+	const firstSighting = (type: string, id: unknown) => {
+		const key = `${type}:${String(id)}`;
+		if (seen.has(key)) return false;
+		seen.add(key);
+		return true;
+	};
+	// By name, dosya.dev pages by position instead of offset (keyset), which
+	// files arriving or leaving cannot shift. Other orders only have offsets.
+	let useCursor = sort === 'name';
+	let cursor = '';
 
 	for (let page = 1; results.length < limit; page++) {
 		const qs: IDataObject = {
 			workspace_id: workspaceId,
 			sort,
-			page,
 			per_page: Math.min(LIST_PAGE_SIZE, Math.max(10, limit === Infinity ? LIST_PAGE_SIZE : limit)),
 		};
+		if (useCursor) {
+			qs.dir = 'asc';
+			qs.cursor = cursor;
+		} else {
+			qs.page = page;
+		}
 		if (folderId) qs.folder_id = folderId;
 		const response = await dosyaRequest.call(this, {
 			method: 'GET',
@@ -383,12 +586,19 @@ export async function listFiles(this: IExecuteFunctions, i: number): Promise<INo
 			itemIndex: i,
 		});
 		const body = response.body;
+		if (!Array.isArray(body.files)) {
+			throw new NodeOperationError(this.getNode(), "dosya.dev's answer did not include the file list", {
+				description: 'Try again in a few minutes.',
+				itemIndex: i,
+			});
+		}
 
 		// Subfolders are not paginated: every page repeats the full list, so
 		// they are taken from the first page only.
 		if (page === 1 && includeFolders) {
 			for (const folder of (body.folders as IDataObject[]) ?? []) {
 				if (results.length >= limit) break;
+				if (!firstSighting('folder', folder.id)) continue;
 				push({
 					type: 'folder',
 					id: folder.id,
@@ -406,6 +616,7 @@ export async function listFiles(this: IExecuteFunctions, i: number): Promise<INo
 		const files = (body.files as IDataObject[]) ?? [];
 		for (const file of files) {
 			if (results.length >= limit) break;
+			if (!firstSighting('file', file.id)) continue;
 			push({
 				type: 'file',
 				id: file.id,
@@ -422,8 +633,17 @@ export async function listFiles(this: IExecuteFunctions, i: number): Promise<INo
 		}
 
 		const pagination = (body.pagination as IDataObject) ?? {};
+		if (files.length === 0) break;
+		if (useCursor && typeof pagination.next_cursor !== 'undefined') {
+			if (typeof pagination.next_cursor !== 'string' || pagination.next_cursor === '') break;
+			cursor = pagination.next_cursor;
+			continue;
+		}
+		// A server without keyset paging ignores the cursor and answered page 1:
+		// carry on with offsets from page 2.
+		useCursor = false;
 		const totalPages = Number(pagination.total_pages ?? 1);
-		if (files.length === 0 || page >= totalPages) break;
+		if (page >= totalPages) break;
 	}
 	return results;
 }
@@ -464,7 +684,7 @@ export async function createFolder(this: IExecuteFunctions, i: number): Promise<
 		idempotent: true,
 		itemIndex: i,
 	});
-	const folder = (response.body.folder ?? {}) as IDataObject;
+	const folder = expectObject(this, response.body, 'folder', 'id', i);
 	const createdCount = Number(response.body.created_count ?? 0);
 	return {
 		json: {
@@ -481,6 +701,101 @@ export async function createFolder(this: IExecuteFunctions, i: number): Promise<
 
 /* -------------------------------------------------------- create share link */
 
+function optionError(context: IExecuteFunctions, message: string, description: string, itemIndex: number) {
+	return new NodeOperationError(context.getNode(), message, { description, itemIndex });
+}
+
+/**
+ * The share options as dosya.dev expects them. n8n does not convert an
+ * expression's result to the field's declared type, so a number can arrive in
+ * Access Code and text in Expires In Days or View Only. Each is converted when
+ * the meaning is clear and refused otherwise: a protection that was asked for
+ * is never silently left out of the link.
+ */
+export function shareOptionsBody(
+	context: IExecuteFunctions,
+	options: IDataObject,
+	itemIndex: number,
+): { body: IDataObject; wantsPassword: boolean; wantsExpiry: boolean; wantsViewOnly: boolean } {
+	const body: IDataObject = {};
+
+	const rawDays = options.expiresInDays;
+	if (rawDays !== undefined && rawDays !== null && rawDays !== '') {
+		const days =
+			typeof rawDays === 'number'
+				? rawDays
+				: typeof rawDays === 'string' && /^\s*\d+(\.\d+)?\s*$/.test(rawDays)
+					? Number(rawDays)
+					: NaN;
+		if (!Number.isFinite(days) || days < 0) {
+			throw optionError(
+				context,
+				`Expires In Days must be a number of days, not ${JSON.stringify(rawDays)}`,
+				'Enter 0 for the workspace default, or a positive number of days. If it comes from an expression, make it return a number such as 7.',
+				itemIndex,
+			);
+		}
+		if (days > 0) body.expires_in_days = days;
+	}
+
+	const rawCode = options.accessCode;
+	if (rawCode !== undefined && rawCode !== null && rawCode !== '') {
+		let code: string;
+		if (typeof rawCode === 'string') code = rawCode;
+		else if ((typeof rawCode === 'number' && Number.isFinite(rawCode)) || typeof rawCode === 'bigint') code = String(rawCode);
+		else {
+			throw optionError(
+				context,
+				'The access code must be text',
+				'If it comes from an expression, make it return text or a number.',
+				itemIndex,
+			);
+		}
+		if (code.trim().length < 8) {
+			throw optionError(
+				context,
+				'The access code is shorter than 8 characters',
+				'dosya.dev needs an access code of at least 8 characters.',
+				itemIndex,
+			);
+		}
+		// The API calls it `password`. It is what a recipient types to open
+		// the link, not a dosya.dev account password.
+		body.password = code;
+	}
+
+	const rawViewOnly = options.viewOnly;
+	let viewOnly = false;
+	if (rawViewOnly === true || rawViewOnly === 1) viewOnly = true;
+	else if (typeof rawViewOnly === 'string' && rawViewOnly.trim() !== '') {
+		const v = rawViewOnly.trim().toLowerCase();
+		if (v === 'true') viewOnly = true;
+		else if (v !== 'false') {
+			throw optionError(
+				context,
+				`View Only must be true or false, not ${JSON.stringify(rawViewOnly)}`,
+				'If it comes from an expression, make it return true or false.',
+				itemIndex,
+			);
+		}
+	} else if (rawViewOnly !== undefined && rawViewOnly !== null && rawViewOnly !== false && rawViewOnly !== 0 && rawViewOnly !== '') {
+		throw optionError(
+			context,
+			'View Only must be true or false',
+			'If it comes from an expression, make it return true or false.',
+			itemIndex,
+		);
+	}
+	if (viewOnly) body.lock_mode = 'view_only';
+
+	return {
+		body,
+		wantsPassword: body.password !== undefined,
+		wantsExpiry: body.expires_in_days !== undefined,
+		wantsViewOnly: viewOnly,
+	};
+}
+
 export async function createShareLink(this: IExecuteFunctions, i: number): Promise<INodeExecutionData> {
 	const target = this.getNodeParameter('shareTarget', i) as 'file' | 'folder';
 	const targetId =
@@ -488,22 +803,7 @@ export async function createShareLink(this: IExecuteFunctions, i: number): Promi
 			? requireValue(this, folderIdOrRoot(rlValue(this, 'shareFolder', i)) ?? '', 'folder', i)
 			: requireValue(this, rlValue(this, 'file', i), 'file', i);
 	const options = this.getNodeParameter('options', i, {}) as IDataObject;
-
-	const body: IDataObject = {};
-	const days = Number(options.expiresInDays ?? 0);
-	if (days > 0) body.expires_in_days = days;
-	if (typeof options.accessCode === 'string' && options.accessCode !== '') {
-		if (options.accessCode.length < 8) {
-			throw new NodeOperationError(this.getNode(), 'The access code is shorter than 8 characters', {
-				description: 'dosya.dev needs an access code of at least 8 characters.',
-				itemIndex: i,
-			});
-		}
-		// The API calls it `password`. It is what a recipient types to open
-		// the link, not a dosya.dev account password.
-		body.password = options.accessCode;
-	}
-	if (options.viewOnly === true) body.lock_mode = 'view_only';
+	const { body, wantsPassword, wantsExpiry, wantsViewOnly } = shareOptionsBody(this, options, i);
 
 	const path =
 		target === 'folder'
@@ -520,7 +820,35 @@ export async function createShareLink(this: IExecuteFunctions, i: number): Promi
 		idempotent: false,
 		itemIndex: i,
 	});
-	const link = (response.body.link ?? {}) as IDataObject;
+	const link = expectObject(this, response.body, 'link', 'id', i);
+	if (typeof link.url !== 'string' || link.url === '') {
+		throw new NodeOperationError(this.getNode(), "dosya.dev's answer did not include the link's address", {
+			description: 'Check dosya.dev before running this step again: the link may have been created.',
+			itemIndex: i,
+		});
+	}
+
+	// Confirm the link carries what was asked for before handing it on. A
+	// server that predates `is_password_protected` leaves it out; then only
+	// the fields it does report are checked.
+	const missing: string[] = [];
+	if (wantsPassword && link.is_password_protected !== undefined && link.is_password_protected !== true && link.is_password_protected !== 1) {
+		missing.push('access code');
+	}
+	if (wantsExpiry && (link.expires_at === null || link.expires_at === undefined)) missing.push('expiry');
+	if (wantsViewOnly && link.lock_mode !== 'view_only') missing.push('view-only');
+	if (missing.length > 0) {
+		const revoked = await dosyaRequest
+			.call(this, { method: 'POST', path: `/api/shares/${encodeURIComponent(String(link.id))}/revoke`, idempotent: true, itemIndex: i })
+			.then(() => true, () => false);
+		throw new NodeOperationError(this.getNode(), `dosya.dev created the link without its ${missing.join(', ')}`, {
+			description: revoked
+				? 'The link was revoked straight away, so nobody can open it. Try again, and contact dosya.dev support if it keeps happening.'
+				: `The link could not be revoked automatically. Revoke it in dosya.dev now: ${String(link.url)}`,
+			itemIndex: i,
+		});
+	}
+
 	return {
 		json: {
 			id: link.id,
@@ -529,7 +857,10 @@ export async function createShareLink(this: IExecuteFunctions, i: number): Promi
 			target_id: targetId,
 			expires_at: isoFromUnix(link.expires_at),
 			view_only: link.lock_mode === 'view_only',
-			access_code_required: body.password !== undefined,
+			access_code_required:
+				link.is_password_protected !== undefined
+					? link.is_password_protected === true || link.is_password_protected === 1
+					: wantsPassword,
 			access_mode: link.access_mode,
 			created_at: isoFromUnix(link.created_at),
 		},

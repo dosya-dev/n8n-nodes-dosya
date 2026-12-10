@@ -54,6 +54,7 @@ export function fakeContext(options: {
 	executionId?: string;
 	items?: number;
 	continueOnFail?: boolean;
+	runIndex?: number;
 }) {
 	const calls: Call[] = [];
 	const queue = [...(options.api ?? [])];
@@ -85,6 +86,7 @@ export function fakeContext(options: {
 		getExecutionId: () => options.executionId ?? 'exec-1',
 		getInputData: () => Array.from({ length: options.items ?? 1 }, () => ({ json: {} })),
 		continueOnFail: () => options.continueOnFail ?? false,
+		getWorkflowDataProxy: () => ({ $runIndex: options.runIndex ?? 0 }),
 		getNodeParameter: (name: string, _i: number, fallback?: unknown) =>
 			name in options.params ? options.params[name] : fallback,
 		helpers: {
@@ -114,7 +116,7 @@ export function fakeContext(options: {
 			prepareBinaryData: async (data: unknown, fileName?: string, mimeType?: string) => {
 				const bytes = Buffer.isBuffer(data) ? data : await collect(data);
 				prepared.push({ data: bytes, fileName, mimeType });
-				return { data: '', fileName, mimeType, fileSize: String(bytes.length) } as IBinaryData;
+				return { data: bytes.toString('base64'), fileName, mimeType, fileSize: String(bytes.length) } as IBinaryData;
 			},
 		},
 	};
