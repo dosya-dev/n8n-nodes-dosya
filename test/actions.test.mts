@@ -457,6 +457,27 @@ describe('Get Many: findings from the 2026-12 n8n report', () => {
 		expect(calls[1].qs).toMatchObject({ cursor: 'c2' });
 	});
 
+	it('stops with an error when the cursor does not move forward', async () => {
+		const same = { status: 200, body: { ok: true, files: [file(1)], pagination: { next_cursor: 'c1' } } };
+		const { context, calls } = fakeContext({
+			params: { workspace: 'ws_test', folder: '', returnAll: true, options: { sort: 'name' } },
+			api: [same, same, same, same],
+		});
+		await expect(listFiles.call(context, 0)).rejects.toThrow(/same page/);
+		expect(calls.length).toBeLessThanOrEqual(2);
+	});
+
+	it('stops with an error when a new cursor brings only files already returned', async () => {
+		const { context } = fakeContext({
+			params: { workspace: 'ws_test', folder: '', returnAll: true, options: { sort: 'name' } },
+			api: [
+				{ status: 200, body: { ok: true, files: [file(1)], pagination: { next_cursor: 'c2' } } },
+				{ status: 200, body: { ok: true, files: [file(1)], pagination: { next_cursor: 'c3' } } },
+			],
+		});
+		await expect(listFiles.call(context, 0)).rejects.toThrow(/same page/);
+	});
+
 	it('BUG-001: an answer without a file list is not an empty folder', async () => {
 		const { context } = fakeContext({
 			params: { workspace: 'ws_test', folder: '', returnAll: true, options: {} },
@@ -497,7 +518,7 @@ describe('Create Share Link', () => {
 	it('shares a file with options mapped to the API', async () => {
 		const { context, calls } = fakeContext({
 			params: { shareTarget: 'file', file: 'file_1', options: { expiresInDays: 7, accessCode: 'correct-horse', viewOnly: true } },
-			api: [link],
+			api: [{ ...link, body: { ...link.body, link: { ...link.body.link, is_password_protected: true } } }],
 		});
 		const out = await createShareLink.call(context, 0);
 		expect(calls[0].url).toBe('https://api.dosya.dev/api/files/file_1/share');
@@ -580,6 +601,48 @@ describe('Create Share Link: SEC-F-001, options from expressions', () => {
 		const { promise, calls } = run({ accessCode: 'correct-horse' }, [ok({ is_password_protected: false }), { status: 200, body: { ok: true } }]);
 		await expect(promise).rejects.toThrow(/without its access code/);
 		expect(calls[1]).toMatchObject({ method: 'POST', url: 'https://api.dosya.dev/api/shares/lnk_1/revoke' });
+	});
+
+	it('refuses an option that was added but evaluates to nothing, before any link exists', async () => {
+		for (const [key, label] of [['accessCode', 'Access Code'], ['expiresInDays', 'Expires In Days'], ['viewOnly', 'View Only']] as const) {
+			for (const value of [null, '', '   ', undefined]) {
+				const { promise, calls } = run({ [key]: value });
+				await expect(promise).rejects.toThrow(`${label} is empty`);
+				expect(calls).toHaveLength(0);
+			}
+		}
+	});
+
+	it('treats an access code the answer does not confirm as missing', async () => {
+		const { promise, calls } = run({ accessCode: 'correct-horse' }, [ok({}), { status: 200, body: { ok: true } }]);
+		await expect(promise).rejects.toThrow(/confirmed access code/);
+		expect(calls[1]).toMatchObject({ url: 'https://api.dosya.dev/api/shares/lnk_1/revoke' });
+	});
+
+	it('refuses a link that expires much later than asked', async () => {
+		const tenYears = 1791000000 + 10 * 365 * 86_400;
+		const { promise, calls } = run({ expiresInDays: 1 }, [ok({ expires_at: tenYears }), { status: 200, body: { ok: true } }]);
+		await expect(promise).rejects.toThrow(/expires later than asked/);
+		expect(calls[1]).toMatchObject({ url: 'https://api.dosya.dev/api/shares/lnk_1/revoke' });
+	});
+
+	it('accepts an expiry within a day of the one asked for', async () => {
+		const { promise } = run({ expiresInDays: 1 }, [ok({ expires_at: 1791000000 + 86_400 + 3600 })]);
+		await expect(promise).resolves.toBeDefined();
+	});
+
+	it('revokes a link whose answer has an id but no address', async () => {
+		const { promise, calls } = run({}, [ok({ url: '' }), { status: 200, body: { ok: true } }]);
+		await expect(promise).rejects.toThrow(/address/);
+		expect(calls[1]).toMatchObject({ url: 'https://api.dosya.dev/api/shares/lnk_1/revoke' });
+	});
+
+	it('names the link by id, never by its address, when revoking fails', async () => {
+		const { promise } = run({ accessCode: 'correct-horse' }, [ok({ is_password_protected: false }), { status: 403, body: { ok: false, error: 'Forbidden' } }]);
+		const err = (await promise.catch((e: unknown) => e)) as { message: string; description?: string };
+		const text = `${err.message} ${err.description ?? ''}`;
+		expect(text).toContain('lnk_1');
+		expect(text).not.toContain('dosya.dev/s/abc');
 	});
 
 	it('fails when a view-only link comes back downloadable', async () => {

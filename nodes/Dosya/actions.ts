@@ -564,6 +564,15 @@ export async function listFiles(this: IExecuteFunctions, i: number): Promise<INo
 	// files arriving or leaving cannot shift. Other orders only have offsets.
 	let useCursor = sort === 'name';
 	let cursor = '';
+	// A cursor the server already handed out, or a page with no file not seen
+	// before, means paging is not moving forward. Offset paging ends at
+	// total_pages, but keyset paging has no such bound and would loop forever.
+	const seenCursors = new Set<string>();
+	const stalled = () =>
+		new NodeOperationError(this.getNode(), 'dosya.dev kept answering with the same page', {
+			description: 'The listing stopped moving forward, so it was ended instead of repeating forever. Try again in a few minutes.',
+			itemIndex: i,
+		});
 
 	for (let page = 1; results.length < limit; page++) {
 		const qs: IDataObject = {
@@ -614,9 +623,11 @@ export async function listFiles(this: IExecuteFunctions, i: number): Promise<INo
 		}
 
 		const files = (body.files as IDataObject[]) ?? [];
+		let newFiles = 0;
 		for (const file of files) {
 			if (results.length >= limit) break;
 			if (!firstSighting('file', file.id)) continue;
+			newFiles++;
 			push({
 				type: 'file',
 				id: file.id,
@@ -636,6 +647,9 @@ export async function listFiles(this: IExecuteFunctions, i: number): Promise<INo
 		if (files.length === 0) break;
 		if (useCursor && typeof pagination.next_cursor !== 'undefined') {
 			if (typeof pagination.next_cursor !== 'string' || pagination.next_cursor === '') break;
+			if (results.length >= limit) break;
+			if (newFiles === 0 || seenCursors.has(pagination.next_cursor)) throw stalled();
+			seenCursors.add(pagination.next_cursor);
 			cursor = pagination.next_cursor;
 			continue;
 		}
@@ -718,6 +732,25 @@ export function shareOptionsBody(
 	itemIndex: number,
 ): { body: IDataObject; wantsPassword: boolean; wantsExpiry: boolean; wantsViewOnly: boolean } {
 	const body: IDataObject = {};
+
+	// An option the user added to the node is a protection they asked for. An
+	// expression that comes back empty (a renamed column, an empty cell, a
+	// missing field) must not quietly turn into "no protection": it is refused
+	// here, and a link without that protection needs the option removed.
+	const blank = (v: unknown) => v === undefined || v === null || (typeof v === 'string' && v.trim() === '');
+	const emptyOption = (key: string, label: string, fix: string) => {
+		if (Object.prototype.hasOwnProperty.call(options, key) && blank(options[key])) {
+			throw optionError(
+				context,
+				`${label} is empty`,
+				`${fix} If it comes from an expression, check that the field exists and has a value. To create the link without it, remove ${label} from the options.`,
+				itemIndex,
+			);
+		}
+	};
+	emptyOption('accessCode', 'Access Code', 'Enter an access code of at least 8 characters.');
+	emptyOption('expiresInDays', 'Expires In Days', 'Enter a number of days, or 0 for the workspace default.');
+	emptyOption('viewOnly', 'View Only', 'Set it to true or false.');
 
 	const rawDays = options.expiresInDays;
 	if (rawDays !== undefined && rawDays !== null && rawDays !== '') {
@@ -821,33 +854,45 @@ export async function createShareLink(this: IExecuteFunctions, i: number): Promi
 		itemIndex: i,
 	});
 	const link = expectObject(this, response.body, 'link', 'id', i);
-	if (typeof link.url !== 'string' || link.url === '') {
-		throw new NodeOperationError(this.getNode(), "dosya.dev's answer did not include the link's address", {
-			description: 'Check dosya.dev before running this step again: the link may have been created.',
+	const linkId = String(link.id);
+	// Revoke a link this step created but cannot hand on as asked. The error
+	// names the link by its id, never its address: with Continue On Fail the
+	// error travels on in the item, and an address in it would be an open,
+	// unprotected link in whatever logs or messages come next.
+	const refuse = async (message: string) => {
+		const revoked = await dosyaRequest
+			.call(this, { method: 'POST', path: `/api/shares/${encodeURIComponent(linkId)}/revoke`, idempotent: true, itemIndex: i })
+			.then(() => true, () => false);
+		throw new NodeOperationError(this.getNode(), message, {
+			description: revoked
+				? 'The link was revoked straight away, so nobody can open it. Try again, and contact dosya.dev support if it keeps happening.'
+				: `The link could not be revoked automatically. Revoke the share link with id ${linkId} in dosya.dev now.`,
 			itemIndex: i,
 		});
+	};
+	if (typeof link.url !== 'string' || link.url === '') {
+		await refuse("dosya.dev's answer did not include the link's address");
 	}
 
 	// Confirm the link carries what was asked for before handing it on. A
-	// server that predates `is_password_protected` leaves it out; then only
-	// the fields it does report are checked.
+	// protection the answer does not confirm counts as missing: reporting it
+	// as present without having checked it is exactly the silent gap this
+	// step exists to prevent.
 	const missing: string[] = [];
-	if (wantsPassword && link.is_password_protected !== undefined && link.is_password_protected !== true && link.is_password_protected !== 1) {
-		missing.push('access code');
+	if (wantsPassword && link.is_password_protected !== true && link.is_password_protected !== 1) {
+		missing.push(link.is_password_protected === undefined ? 'confirmed access code' : 'access code');
 	}
-	if (wantsExpiry && (link.expires_at === null || link.expires_at === undefined)) missing.push('expiry');
+	if (wantsExpiry) {
+		const expiresAt = typeof link.expires_at === 'number' ? link.expires_at : Number(link.expires_at);
+		const createdAt = typeof link.created_at === 'number' && link.created_at > 0 ? link.created_at : Math.floor(Date.now() / 1000);
+		// A day of slack covers rounding to whole days and clock skew. An
+		// earlier expiry than asked is stricter, so only a later one is refused.
+		const latest = createdAt + (body.expires_in_days as number) * 86_400 + 86_400;
+		if (link.expires_at === null || link.expires_at === undefined || !Number.isFinite(expiresAt) || expiresAt <= 0) missing.push('expiry');
+		else if (expiresAt > latest) missing.push('requested expiry (it expires later than asked)');
+	}
 	if (wantsViewOnly && link.lock_mode !== 'view_only') missing.push('view-only');
-	if (missing.length > 0) {
-		const revoked = await dosyaRequest
-			.call(this, { method: 'POST', path: `/api/shares/${encodeURIComponent(String(link.id))}/revoke`, idempotent: true, itemIndex: i })
-			.then(() => true, () => false);
-		throw new NodeOperationError(this.getNode(), `dosya.dev created the link without its ${missing.join(', ')}`, {
-			description: revoked
-				? 'The link was revoked straight away, so nobody can open it. Try again, and contact dosya.dev support if it keeps happening.'
-				: `The link could not be revoked automatically. Revoke it in dosya.dev now: ${String(link.url)}`,
-			itemIndex: i,
-		});
-	}
+	if (missing.length > 0) await refuse(`dosya.dev created the link without its ${missing.join(', ')}`);
 
 	return {
 		json: {
@@ -857,10 +902,7 @@ export async function createShareLink(this: IExecuteFunctions, i: number): Promi
 			target_id: targetId,
 			expires_at: isoFromUnix(link.expires_at),
 			view_only: link.lock_mode === 'view_only',
-			access_code_required:
-				link.is_password_protected !== undefined
-					? link.is_password_protected === true || link.is_password_protected === 1
-					: wantsPassword,
+			access_code_required: link.is_password_protected === true || link.is_password_protected === 1,
 			access_mode: link.access_mode,
 			created_at: isoFromUnix(link.created_at),
 		},
