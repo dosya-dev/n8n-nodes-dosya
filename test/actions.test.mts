@@ -1,4 +1,5 @@
 import { createHash } from 'crypto';
+import type { INodeExecutionData } from 'n8n-workflow';
 import { describe, expect, it, vi } from 'vitest';
 
 vi.mock('n8n-workflow', async (importOriginal) => ({
@@ -16,7 +17,7 @@ import {
 	resolveFileName,
 	uploadFile,
 } from '../nodes/Dosya/actions';
-import { Dosya } from '../nodes/Dosya/Dosya.node';
+import { Dosya, errorOutput, routedErrorOutput } from '../nodes/Dosya/Dosya.node';
 import { collect, fakeContext, streamOf } from './fake-context';
 
 const MB = 1024 * 1024;
@@ -664,6 +665,66 @@ describe('execute', () => {
 		});
 		const [out] = await new Dosya().execute.call(context);
 		expect(out[0].pairedItem).toEqual({ item: 0 });
+		expect(out[0].json).toMatchObject({ error: "You don't have permission to create folders", httpCode: 403 });
+		expect(out[1].json).toMatchObject({ id: 'fld_1', created: true });
+	});
+
+	/**
+	 * How n8n decides that an item belongs on the error output, copied from
+	 * handleNodeErrorOutput in n8n-core. Releases differ, so an item has to
+	 * satisfy each of them: 1.x and 2.x want no key beyond `error` and
+	 * `message`, 3.x also lets `details` pass.
+	 */
+	const goesToErrorOutput = {
+		'n8n 1.x and 2.x': (item: INodeExecutionData) => {
+			const keys = Object.keys(item.json);
+			return Boolean(item.error)
+				|| (Boolean(item.json.error) && keys.length === 1)
+				|| (Boolean(item.json.error) && Boolean(item.json.message) && keys.length === 2);
+		},
+		'n8n 3.x': (item: INodeExecutionData) =>
+			Boolean(item.error)
+			|| (Boolean(item.json.error) && Object.keys(item.json).every((key) => ['error', 'message', 'details'].includes(key))),
+	};
+
+	const failThenSucceed = (onError: 'continueRegularOutput' | 'continueErrorOutput') =>
+		fakeContext({
+			params: { resource: 'folder', operation: 'create', workspace: 'ws_test', folder: '', name: 'Acme', options: {} },
+			items: 2,
+			onError,
+			api: [
+				{ status: 403, body: { ok: false, error: "You don't have permission to create folders", code: 'forbidden' } },
+				{ status: 201, body: { ok: true, folder: { id: 'fld_1', name: 'Acme' }, created_count: 1 } },
+			],
+		}).context;
+
+	describe.each(Object.entries(goesToErrorOutput))('Continue (using error output) in %s', (_release, isErrorItem) => {
+		it('sends a failed input to the error output and a finished one to the regular output', async () => {
+			const [out] = await new Dosya().execute.call(failThenSucceed('continueErrorOutput'));
+			expect(out.map(isErrorItem)).toEqual([true, false]);
+		});
+	});
+
+	it('keeps the status and the refusal code on the error output, where a workflow can branch on them', async () => {
+		const [out] = await new Dosya().execute.call(failThenSucceed('continueErrorOutput'));
+		expect(out[0].pairedItem).toEqual({ item: 0 });
+		expect(out[0].json).toMatchObject({
+			message: "You don't have permission to create folders",
+			error: { message: "You don't have permission to create folders", httpCode: 403 },
+		});
+		// n8n replaces the whole item with its message when `error` is set on it,
+		// which would drop the status and the input's own fields.
+		expect(out[0].error).toBeUndefined();
+	});
+
+	it('still routes a failure that carries no message', () => {
+		for (const release of Object.values(goesToErrorOutput)) {
+			expect(release({ json: routedErrorOutput(errorOutput(new Error(''))) })).toBe(true);
+		}
+	});
+
+	it('keeps the flat fields when failed items stay on the regular output', async () => {
+		const [out] = await new Dosya().execute.call(failThenSucceed('continueRegularOutput'));
 		expect(out[0].json).toMatchObject({ error: "You don't have permission to create folders", httpCode: 403 });
 		expect(out[1].json).toMatchObject({ id: 'fld_1', created: true });
 	});

@@ -430,7 +430,9 @@ export class Dosya implements INodeType {
 				}
 			} catch (error) {
 				if (this.continueOnFail()) {
-					returnData.push({ json: errorOutput(error), pairedItem: { item: i } });
+					const failed = errorOutput(error);
+					const toErrorOutput = this.getNode().onError === 'continueErrorOutput';
+					returnData.push({ json: toErrorOutput ? routedErrorOutput(failed) : failed, pairedItem: { item: i } });
 					continue;
 				}
 				throw asNodeError(this, error, i);
@@ -441,9 +443,9 @@ export class Dosya implements INodeType {
 }
 
 /**
- * The item a failure becomes with Continue On Fail: the message plus what a
- * workflow can branch on (the HTTP status and dosya.dev's refusal code), so
- * an IF node need not parse the sentence.
+ * The item a failure becomes on the regular output (Continue): the message
+ * plus what a workflow can branch on (the HTTP status and dosya.dev's refusal
+ * code), so an IF node need not parse the sentence.
  */
 export function errorOutput(error: unknown): IDataObject {
 	const e = error as { message?: unknown; description?: unknown; httpCode?: unknown; context?: { data?: unknown }; cause?: unknown };
@@ -454,4 +456,19 @@ export function errorOutput(error: unknown): IDataObject {
 	const code = (e as { errorResponse?: { code?: unknown } })?.errorResponse?.code;
 	if (typeof code === 'string' && code) out.code = code;
 	return out;
+}
+
+/**
+ * A failure in the shape n8n needs to put it on the error output ("Continue
+ * (using error output)"). n8n tells failed items apart by their fields: every
+ * release accepts `error` with `message`, and none accepts the flat fields
+ * above, which left failures on the regular output as if they had worked. So
+ * the details move inside `error`. Marking the item itself (`item.error`)
+ * would route it too, but n8n then keeps only the message and drops the status
+ * and the input's own fields, such as which file failed.
+ */
+export function routedErrorOutput(failed: IDataObject): IDataObject {
+	const { error, ...details } = failed;
+	const message = error || 'The dosya.dev operation failed';
+	return { error: { message, ...details }, message };
 }

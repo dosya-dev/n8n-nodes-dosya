@@ -54,6 +54,8 @@ export function fakeContext(options: {
 	executionId?: string;
 	items?: number;
 	continueOnFail?: boolean;
+	/** The node's On Error setting, as n8n stores it on the node. */
+	onError?: 'stopWorkflow' | 'continueRegularOutput' | 'continueErrorOutput';
 	runIndex?: number;
 }) {
 	const calls: Call[] = [];
@@ -82,10 +84,11 @@ export function fakeContext(options: {
 	};
 
 	const context = {
-		getNode: () => NODE,
+		getNode: () => (options.onError ? { ...NODE, onError: options.onError } : NODE),
 		getExecutionId: () => options.executionId ?? 'exec-1',
 		getInputData: () => Array.from({ length: options.items ?? 1 }, () => ({ json: {} })),
-		continueOnFail: () => options.continueOnFail ?? false,
+		// n8n answers true for both Continue settings, whichever output they use.
+		continueOnFail: () => options.continueOnFail ?? (options.onError !== undefined && options.onError !== 'stopWorkflow'),
 		getWorkflowDataProxy: () => ({ $runIndex: options.runIndex ?? 0 }),
 		getNodeParameter: (name: string, _i: number, fallback?: unknown) =>
 			name in options.params ? options.params[name] : fallback,

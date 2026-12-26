@@ -58,7 +58,10 @@ Upload reads the file from a binary field of the incoming item. To find its name
 - **Create Folder:** `id`, `name`, `parent_id`, `workspace_id`, `created` (false when an existing folder was reused), `created_count`
 - **Create Share Link:** `id`, `url`, `target_type`, `target_id`, `expires_at`, `view_only`, `access_code_required`, `access_mode`, `created_at`
 
-With **Continue On Fail** (or the error output) on, a failed item carries `error`, plus `description`, `httpCode` and dosya.dev's refusal `code` when there is one, so an IF node can branch on them.
+When an item fails, the node's **On Error** setting decides what comes out:
+
+- **Continue:** the failed item stays on the regular output and carries `error` (the message), plus `description`, `httpCode` and dosya.dev's refusal `code` when there is one, so an IF node can branch on them.
+- **Continue (using error output):** the failed item leaves through the error output with the fields of its input, `message`, and `error` holding `message`, `description`, `httpCode` and `code`. Read the status with `{{ $json.error.httpCode }}`.
 
 ### Share options from expressions
 
